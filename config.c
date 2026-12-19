@@ -1303,6 +1303,9 @@ parse_section_scrollback(struct context *ctx)
             return value_to_wchars(ctx, &conf->scrollback.indicator.text);
     }
 
+    else if (streq(key, "smooth-scrolling"))
+        return value_to_bool(ctx, &conf->scrollback.smooth_scrolling);
+
     else if (streq(key, "multiplier"))
         return value_to_float(ctx, &conf->scrollback.multiplier);
 
@@ -3588,6 +3591,7 @@ config_load(struct config *conf, const char *conf_path,
                 .text = xc32dup(U""),
             },
             .multiplier = 3.,
+            .smooth_scrolling = true,
         },
         .colors_dark = {
             .fg = default_foreground,

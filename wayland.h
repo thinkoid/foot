@@ -217,6 +217,10 @@ struct seat {
         double aggregated[2];
         double aggregated_120[2];
         bool have_discrete;
+        bool have_axis_source;
+        enum wl_pointer_axis_source axis_source;
+        bool hi_res_wheel;
+        int64_t last_hi_res_wheel_ms;
     } mouse;
 
     /* Clipboard */

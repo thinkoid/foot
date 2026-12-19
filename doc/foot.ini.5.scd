@@ -849,6 +849,12 @@ xdgtoken=95ebdfe56e4f47ddb5bba9d7dc3a2c35
 	Amount to multiply mouse scrolling with. It is a decimal number,
 	i.e. fractions are allowed. Default: _3.0_.
 
+*smooth-scrolling*
+	Scroll normal-screen history in pixels with a mouse wheel or touchpad.
+	Continuous movement follows the pointer axis directly. Short wheel
+	steps animate over 80 ms. Keyboard scrolling, touchscreen gestures
+	and application output move by whole rows. Default: _yes_.
+
 *indicator-position*
 	Configures the style of the scrollback position indicator. One of
 	*none*, *fixed* or *relative*. *none* disables the indicator

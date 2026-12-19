@@ -32,6 +32,12 @@ int grid_row_sb_to_abs_precalc_sb_start(
     const struct grid *grid, int sb_start, int sb_rel_row);
 
 static inline int
+grid_render_rows(const struct terminal *term)
+{
+    return term->rows + (term->render.scroll.skip != 0);
+}
+
+static inline int
 grid_row_absolute(const struct grid *grid, int row_no)
 {
     return (grid->offset + row_no) & (grid->num_rows - 1);

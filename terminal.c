@@ -463,9 +463,21 @@ fdm_blink(struct fdm *fdm, int fd, int events, void *data)
         ? BLINK_OFF : BLINK_ON;
 
     /* Scan all visible cells and mark rows with blinking cells dirty */
+    const int first = (term->grid == &term->normal &&
+                       term->render.scroll.valid &&
+                       term->render.scroll.view == term->grid->view)
+        ? scroll_row(term->render.scroll.shift, term->cell_height)
+        : 0;
+    const int visible_rows = term->grid == &term->normal
+        ? grid_render_rows(term)
+        : term->rows;
+
     bool no_blinking_cells = true;
-    for (int r = 0; r < term->rows; r++) {
-        struct row *row = grid_row_in_view(term->grid, r);
+    for (int r = 0; r < visible_rows; r++) {
+        struct row *row = term->grid->rows[
+            grid_row_absolute_in_view(term->grid, first + r)];
+        if (row == NULL)
+            continue;
         for (int col = 0; col < term->cols; col++) {
             struct cell *cell = &row->cells[col];
 
@@ -2528,6 +2540,8 @@ term_damage_all(struct terminal *term)
 void
 term_damage_view(struct terminal *term)
 {
+    tll_free(term->grid->scroll_damage);
+    term->render.scroll = (struct scroll){0};
     term_damage_rows_in_view(term, 0, term->rows - 1);
 }
 
@@ -2549,8 +2563,20 @@ term_damage_color(struct terminal *term, enum color_source src, int idx)
 {
     xassert(src == COLOR_DEFAULT || src == COLOR_BASE256);
 
-    for (int r = 0; r < term->rows; r++) {
-        struct row *row = grid_row_in_view(term->grid, r);
+    const int first = (term->grid == &term->normal &&
+                       term->render.scroll.valid &&
+                       term->render.scroll.view == term->grid->view)
+        ? scroll_row(term->render.scroll.shift, term->cell_height)
+        : 0;
+    const int visible_rows = term->grid == &term->normal
+        ? grid_render_rows(term)
+        : term->rows;
+
+    for (int r = 0; r < visible_rows; r++) {
+        struct row *row = term->grid->rows[
+            grid_row_absolute_in_view(term->grid, first + r)];
+        if (row == NULL)
+            continue;
         struct cell *cell = &row->cells[0];
         const struct cell *end = &row->cells[term->cols];
 
@@ -3272,7 +3298,9 @@ term_reverse_index(struct terminal *term)
 void
 term_reset_view(struct terminal *term)
 {
-    if (term->grid->view == term->grid->offset)
+    if (term->grid->view == term->grid->offset &&
+        term->render.scroll.shift == 0 &&
+        term->render.scroll.fraction == 0)
         return;
 
     term->grid->view = term->grid->offset;

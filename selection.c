@@ -1317,7 +1317,7 @@ selection_dirty_cells(struct terminal *term)
     pixman_region32_t view = pixman_region_for_coords(
         term,
         &(struct coord){0, term->grid->view},
-        &(struct coord){term->cols - 1, term->grid->view + term->rows - 1});
+        &(struct coord){term->cols - 1, term->grid->view + grid_render_rows(term) - 1});
 
     pixman_region32_t visible_and_selected;
     pixman_region32_init(&visible_and_selected);

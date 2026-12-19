@@ -707,7 +707,7 @@ render_cell(struct terminal *term, pixman_image_t *pix,
     int width = term->cell_width;
     int height = term->cell_height;
     const int x = term->margins.left + col * width;
-    const int y = term->margins.top + row_no * height;
+    const int y = term->margins.top + row_no * height - term->render.scroll.skip;
 
     uint32_t _fg = 0;
     uint32_t _bg = 0;
@@ -1015,15 +1015,15 @@ render_cell(struct terminal *term, pixman_image_t *pix,
         }
     }
 
+    const int top = max(y, term->margins.top);
+    const int bottom = min(y + height, term->height - term->margins.bottom);
     pixman_region32_t clip;
-    pixman_region32_init_rect(
-        &clip, x, y,
-        render_width, term->cell_height);
+    pixman_region32_init_rect(&clip, x, top, render_width, bottom - top);
     pixman_image_set_clip_region32(pix, &clip);
 
     if (damage != NULL) {
         pixman_region32_union_rect(
-            damage, damage, x, y, render_width, term->cell_height);
+            damage, damage, x, top, render_width, bottom - top);
     }
 
     pixman_region32_fini(&clip);
@@ -1512,7 +1512,10 @@ render_sixel_chunk(struct terminal *term, pixman_image_t *pix,
 {
     /* Translate row/column to x/y pixel values */
     const int x = term->margins.left + sixel->pos.col * term->cell_width;
-    const int y = term->margins.top + term_start_row * term->cell_height;
+    const int raw_y = term->margins.top + term_start_row * term->cell_height
+        - term->render.scroll.skip;
+    const int y = max(term->margins.top, raw_y);
+    const int clipped = y - raw_y;
 
     /* Width/height, in pixels - and don't touch the window margins */
     const int width = max(
@@ -1522,8 +1525,8 @@ render_sixel_chunk(struct terminal *term, pixman_image_t *pix,
     const int height = max(
         0,
         min(
-            min(count * term->cell_height,                          /* 'count' number of rows */
-                sixel->height - img_start_row * term->cell_height), /* What remains of the sixel */
+            min(count * term->cell_height,
+                sixel->height - img_start_row * term->cell_height) - clipped,
             term->height - y - term->margins.bottom));
 
     /* Verify we're not stepping outside the grid */
@@ -1539,7 +1542,7 @@ render_sixel_chunk(struct terminal *term, pixman_image_t *pix,
         sixel->pix,
         NULL,
         pix,
-        0, img_start_row * term->cell_height,
+        0, img_start_row * term->cell_height + clipped,
         0, 0,
         x, y,
         width, height);
@@ -1557,7 +1560,7 @@ render_sixel(struct terminal *term, pixman_image_t *pix,
     xassert(sixel->width >= 0);
     xassert(sixel->height >= 0);
 
-    const int view_end = (term->grid->view + term->rows - 1) & (term->grid->num_rows - 1);
+    const int view_end = grid_row_absolute_in_view(term->grid, grid_render_rows(term) - 1);
     const bool last_row_needs_erase = sixel->height % term->cell_height != 0;
     const bool last_col_needs_erase = sixel->width % term->cell_width != 0;
 
@@ -1697,7 +1700,7 @@ render_sixel_images(struct terminal *term, pixman_image_t *pix,
            - scrollback_end
            + term->grid->num_rows) & (term->grid->num_rows - 1);
 
-    const int view_end = view_start + term->rows - 1;
+    const int view_end = view_start + grid_render_rows(term) - 1;
 
     //LOG_DBG("SIXELS: %zu images, view=%d-%d",
     //        tll_length(term->grid->sixel_images), view_start, view_end);
@@ -2997,8 +3000,13 @@ render_scrollback_position(struct terminal *term)
         return;
 
     struct wl_window *win = term->window;
+    const struct scroll *scroll = &term->render.scroll;
+    const int shift = (term->grid == &term->normal &&
+                       scroll->valid && scroll->view == term->grid->view)
+        ? scroll->shift
+        : 0;
 
-    if (term->grid->view == term->grid->offset) {
+    if (term->grid->view == term->grid->offset && shift == 0) {
         if (win->scrollback_indicator.surface.surf != NULL)
             wayl_win_subsurface_destroy(&win->scrollback_indicator);
         return;
@@ -3040,10 +3048,14 @@ render_scrollback_position(struct terminal *term)
      *    0% -> at the beginning of the scrollback
      *  100% -> at the bottom, i.e. where new lines are inserted
      */
+    const int max_view = populated_rows - term->rows;
+    const double view_pos = max(
+        0., min((double)max_view,
+                (double)rebased_view + (double)shift / term->cell_height));
     double percent =
-        rebased_view + term->rows == populated_rows
+        max_view <= 0
         ? 1.0
-        : (double)rebased_view / (populated_rows - term->rows);
+        : view_pos / max_view;
 
     char32_t _text[64];
     const char32_t *text = _text;
@@ -3061,7 +3073,7 @@ render_scrollback_position(struct terminal *term)
 
     case SCROLLBACK_INDICATOR_FORMAT_LINENO: {
         char lineno_str[64];
-        snprintf(lineno_str, sizeof(lineno_str), "%d", rebased_view + 1);
+        snprintf(lineno_str, sizeof(lineno_str), "%d", (int)round(view_pos) + 1);
         mbstoc32(_text, lineno_str, ALEN(_text));
         cell_count = (int)ceilf(log10f(term->grid->num_rows));
         break;
@@ -3202,6 +3214,17 @@ reapply_old_damage(struct terminal *term, struct buffer *new, struct buffer *old
         return;
     }
 
+    /* Whole-row damage subtraction below assumes an aligned viewport.
+     * For age == 1, old->dirty[0] already covers every modified pixel. */
+    if (term->render.scroll.shift != 0 || term->render.scroll.fraction != 0) {
+        pixman_image_set_clip_region32(new->pix[0], &old->dirty[0]);
+        pixman_image_composite32(
+            PIXMAN_OP_SRC, old->pix[0], NULL, new->pix[0],
+            0, 0, 0, 0, 0, 0, term->width, term->height);
+        pixman_image_set_clip_region32(new->pix[0], NULL);
+        return;
+    }
+
     pixman_region32_t dirty;
     pixman_region32_init(&dirty);
 
@@ -3321,6 +3344,134 @@ dirty_cursor(struct terminal *term)
     row->dirty = true;
 }
 
+/* A frame can combine wheel input, keyboard commands and VT output.
+ * Only interpolate when all queued motion came from the pointer. */
+static bool
+scroll_frame(struct terminal *term, int *pixels)
+{
+    struct grid *grid = term->grid;
+    struct scroll *s = &term->render.scroll;
+    const int h = term->cell_height;
+    const int mask = grid->num_rows - 1;
+    const int max_animated_rows = 6;
+    int rows = 0;
+
+    if (!s->valid || term->is_searching || term->selection.ongoing ||
+        term->interactive_resizing.grid != NULL)
+        return false;
+
+    tll_foreach(grid->scroll_damage, it) {
+        const struct damage *d = &it->item;
+        if (d->type == DAMAGE_SCROLL_MOUSE)
+            rows += d->lines;
+        else if (d->type == DAMAGE_SCROLL_REVERSE_MOUSE)
+            rows -= d->lines;
+        else
+            return false;
+
+        if (abs(rows) >= term->rows || (!s->direct && abs(rows) > max_animated_rows))
+            return false;
+    }
+
+    if (((s->view + rows) & mask) != grid->view ||
+        (!s->direct && abs(s->shift - rows * h) > max_animated_rows * h))
+        return false;
+
+#if defined(FOOT_IME_ENABLED) && FOOT_IME_ENABLED
+    tll_foreach(term->wl->seats, it) {
+        if (it->item.ime_focus == term && it->item.ime.preedit.cells != NULL)
+            return false;
+    }
+#endif
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    *pixels = scroll_step(s, rows, h, now.tv_sec * 1000LL + now.tv_nsec / 1000000);
+
+    /* History can be disabled or overwritten between frame callbacks.
+     * Check the ring bounds before looking up either partial row. */
+    const int first = scroll_row(s->shift, h);
+    const int below = (grid->offset - grid->view) & mask;
+    if (first + (s->skip != 0) > below ||
+        first < below - (grid->num_rows - term->rows) ||
+        abs(*pixels) >= term->rows * h)
+        return false;
+
+    for (int i = first; i < 0; i++) {
+        if (grid->rows[(grid->view + i) & mask] == NULL)
+            return false;
+    }
+
+    return true;
+}
+
+static void
+scroll_pixels(struct terminal *term, struct buffer *buf, int pixels)
+{
+    if (pixels == 0)
+        return;
+
+    const int h = term->cell_height;
+    const int height = term->rows * h;
+    const int top = term->margins.top;
+    const int skip = term->render.scroll.skip;
+
+    if (abs(pixels) < height / 2 &&
+        shm_scroll(buf, pixels, top, 0, term->margins.bottom, 0))
+    {
+        const int lines = (abs(pixels) + h - 1) / h;
+        render_margin(term, buf, pixels > 0 ? term->rows - lines : 0,
+                      pixels > 0 ? term->rows : lines, false);
+    } else {
+        uint8_t *base = (uint8_t *)buf->data + top * buf->stride;
+        memmove(base + max(0, -pixels) * buf->stride,
+                base + max(0, pixels) * buf->stride,
+                (height - abs(pixels)) * buf->stride);
+    }
+
+    int first, last;
+    scroll_exposed(pixels, height, h, skip, &first, &last);
+    term_damage_rows_in_view(term, first, last);
+
+    wl_surface_damage_buffer(term->window->surface.surf, 0, top, term->width, height);
+    pixman_region32_union_rect(&buf->dirty[0], &buf->dirty[0],
+                               0, top, term->width, height);
+}
+
+static void
+prepare_scroll(struct terminal *term, struct buffer *buf)
+{
+    struct grid *grid = term->grid;
+    struct scroll *s = &term->render.scroll;
+    if (!term->conf->scrollback.smooth_scrolling || grid != &term->normal) {
+        *s = (struct scroll){0};
+        return;
+    }
+
+    if (s->shift != 0 || s->fraction != 0 || s->direct || s->retarget ||
+        tll_length(grid->scroll_damage) > 0)
+    {
+        const bool shifted = s->shift != 0;
+        int pixels;
+        if (scroll_frame(term, &pixels)) {
+            tll_free(grid->scroll_damage);
+            s->view = grid->view;
+            const int first = scroll_row(s->shift, term->cell_height);
+            grid->view = grid_row_absolute_in_view(grid, first);
+            scroll_pixels(term, buf, pixels);
+            term->render.pending.grid |= s->from != 0;
+            return;
+        }
+
+        if (shifted) {
+            tll_free(grid->scroll_damage);
+            term_damage_view(term);
+        }
+    }
+
+    *s = (struct scroll){.valid = true, .view = grid->view};
+}
+
 static void
 grid_render(struct terminal *term)
 {
@@ -3404,6 +3555,9 @@ grid_render(struct terminal *term)
     shm_addref(buf);
     buf->age = 0;
 
+    /* Workers read the displayed view until the row queue is drained. */
+    const int logical_view = term->grid->view;
+    prepare_scroll(term, buf);
 
     tll_foreach(term->grid->scroll_damage, it) {
         switch (it->item.type) {
@@ -3417,10 +3571,12 @@ grid_render(struct terminal *term)
                 grid_render_scroll_reverse(term, buf, &it->item);
             break;
 
+        case DAMAGE_SCROLL_MOUSE:
         case DAMAGE_SCROLL_IN_VIEW:
             grid_render_scroll(term, buf, &it->item);
             break;
 
+        case DAMAGE_SCROLL_REVERSE_MOUSE:
         case DAMAGE_SCROLL_REVERSE_IN_VIEW:
             grid_render_scroll_reverse(term, buf, &it->item);
             break;
@@ -3470,7 +3626,7 @@ grid_render(struct terminal *term)
          * dirty cell in the middle, we need to re-render the entire
          * string.
          */
-        for (int r = 0; r < term->rows; r++) {
+        for (int r = 0; r < grid_render_rows(term); r++) {
             struct row *row = grid_row_in_view(term->grid, r);
 
             if (!row->dirty)
@@ -3527,7 +3683,7 @@ grid_render(struct terminal *term)
     }
 
 #if defined(_DEBUG)
-    for (int r = 0; r < term->rows; r++) {
+    for (int r = 0; r < grid_render_rows(term); r++) {
         const struct row *row = grid_row_in_view(term->grid, r);
 
         if (row->dirty) {
@@ -3564,7 +3720,7 @@ grid_render(struct terminal *term)
         xassert(tll_length(term->render.workers.queue) == 0);
     }
 
-    for (int r = 0; r < term->rows; r++) {
+    for (int r = 0; r < grid_render_rows(term); r++) {
         struct row *row = grid_row_in_view(term->grid, r);
 
         if (!row->dirty)
@@ -3612,6 +3768,7 @@ grid_render(struct terminal *term)
 
     pixman_region32_fini(&damage);
 
+    term->grid->view = logical_view;
     render_overlay(term);
     render_ime_preedit(term, buf);
     render_scrollback_position(term);
@@ -4319,7 +4476,7 @@ frame_callback(void *data, struct wl_callback *wl_callback, uint32_t callback_da
     wl_callback_destroy(wl_callback);
     term->window->frame_callback = NULL;
 
-    bool grid = term->render.pending.grid;
+    bool grid = term->render.pending.grid && !term->render.app_sync_updates.enabled;
     bool csd = term->render.pending.csd;
     bool search = term->is_searching && term->render.pending.search;
     bool urls = urls_mode_is_active(term) > 0 && term->render.pending.urls;

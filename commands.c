@@ -10,13 +10,13 @@
 #include "url-mode.h"
 #include "util.h"
 
-void
-cmd_scrollback_up(struct terminal *term, int rows)
+static int
+scrollback_up(struct terminal *term, int rows, enum damage_type type)
 {
     if (term->grid == &term->alt)
-        return;
+        return 0;
     if (urls_mode_is_active(term))
-        return;
+        return 0;
 
     const struct grid *grid = term->grid;
     const int view = grid->view;
@@ -30,7 +30,7 @@ cmd_scrollback_up(struct terminal *term, int rows)
 
     rows = min(rows, view_sb_rel);
     if (rows == 0)
-        return;
+        return 0;
 
     int new_view = (view + grid_rows) - rows;
     new_view &= grid_rows - 1;
@@ -50,7 +50,7 @@ cmd_scrollback_up(struct terminal *term, int rows)
 
     if (rows < term->rows) {
         term_damage_scroll(
-            term, DAMAGE_SCROLL_REVERSE_IN_VIEW,
+            term, type,
             (struct scroll_region){0, term->rows}, rows);
         term_damage_rows_in_view(term, 0, rows - 1);
     } else
@@ -58,15 +58,16 @@ cmd_scrollback_up(struct terminal *term, int rows)
 
     render_refresh_urls(term);
     render_refresh(term);
+    return rows;
 }
 
-void
-cmd_scrollback_down(struct terminal *term, int rows)
+static int
+scrollback_down(struct terminal *term, int rows, enum damage_type type)
 {
     if (term->grid == &term->alt)
-        return;
+        return 0;
     if (urls_mode_is_active(term))
-        return;
+        return 0;
 
     const struct grid *grid = term->grid;
     const int offset = grid->offset;
@@ -85,7 +86,7 @@ cmd_scrollback_down(struct terminal *term, int rows)
 
     rows = min(rows, max_rows);
     if (rows == 0)
-        return;
+        return 0;
 
     int new_view = (view + rows) & (grid_rows - 1);
 
@@ -104,7 +105,7 @@ cmd_scrollback_down(struct terminal *term, int rows)
 
     if (rows < term->rows) {
         term_damage_scroll(
-            term, DAMAGE_SCROLL_IN_VIEW,
+            term, type,
             (struct scroll_region){0, term->rows}, rows);
         term_damage_rows_in_view(term, term->rows - rows, screen_rows - 1);
     } else
@@ -112,4 +113,27 @@ cmd_scrollback_down(struct terminal *term, int rows)
 
     render_refresh_urls(term);
     render_refresh(term);
+    return rows;
+}
+
+void
+cmd_scrollback_up(struct terminal *term, int rows)
+{
+    scrollback_up(term, rows, DAMAGE_SCROLL_REVERSE_IN_VIEW);
+}
+
+void
+cmd_scrollback_down(struct terminal *term, int rows)
+{
+    scrollback_down(term, rows, DAMAGE_SCROLL_IN_VIEW);
+}
+
+int
+cmd_scrollback_mouse(struct terminal *term, int rows)
+{
+    if (rows < 0)
+        return -scrollback_up(term, -rows, DAMAGE_SCROLL_REVERSE_MOUSE);
+    if (rows > 0)
+        return scrollback_down(term, rows, DAMAGE_SCROLL_MOUSE);
+    return 0;
 }

@@ -504,6 +504,7 @@ decset_decrst(struct terminal *term, unsigned param, bool enable)
             if (param == 1049)
                 term_save_cursor(term);
 
+            term->render.scroll = (struct scroll){0};
             term->grid = &term->alt;
 
             /* Cursor retains its position from the normal grid */

@@ -6,3 +6,6 @@ config_test = executable(
   dependencies: [pixman, xkb, fontconfig, wayland_client, fcft, tllist])
 
 test('config', config_test)
+
+scroll_test = executable('test-scroll', 'test-scroll.c')
+test('scroll', scroll_test)

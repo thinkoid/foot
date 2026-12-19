@@ -2572,6 +2572,8 @@ wl_pointer_leave(void *data, struct wl_pointer *wl_pointer,
     for (size_t i = 0; i < ALEN(seat->mouse.aggregated); i++)
         seat->mouse.aggregated[i] = 0.0;
     seat->mouse.have_discrete = false;
+    seat->mouse.have_axis_source = false;
+    seat->mouse.hi_res_wheel = false;
 
     seat->mouse_focus = NULL;
     if (old_moused == NULL) {
@@ -3244,6 +3246,25 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
         break;
 
     case TERM_SURF_GRID: {
+        /* Freeze on the row under the pointer before starting a selection.
+         * The ordinary cell coordinates then remain valid during the drag. */
+        const struct scroll *scroll = &term->render.scroll;
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED &&
+            scroll->valid && scroll->view == term->grid->view &&
+            scroll->shift != 0 && term_mouse_grabbed(term, seat))
+        {
+            const int y = max(0, min(seat->mouse.y - term->margins.top,
+                                     term->rows * term->cell_height - 1));
+            const int rows = scroll_row(
+                scroll->shift + y % term->cell_height, term->cell_height);
+            if (rows < 0)
+                cmd_scrollback_up(term, -rows);
+            else if (rows > 0)
+                cmd_scrollback_down(term, rows);
+            term_damage_view(term);
+            render_refresh(term);
+        }
+
         search_cancel(term);
         urls_reset(term);
 
@@ -3373,6 +3394,87 @@ mouse_scroll_multiplier(const struct terminal *term, const struct seat *seat)
         : 1.0;
 }
 
+static bool
+mouse_scroll_pixels(struct seat *seat, uint32_t axis, double pixels, bool direct)
+{
+    struct terminal *term = seat->mouse_focus;
+    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL || pixels == 0 || !isfinite(pixels) ||
+        !term->conf->scrollback.smooth_scrolling ||
+        term->grid != &term->normal || term->is_searching ||
+        term->selection.ongoing || urls_mode_is_active(term) ||
+        !term_mouse_grabbed(term, seat))
+    {
+        return false;
+    }
+
+    /* Preserve custom bindings (including Ctrl+wheel font changes). */
+    int button = pixels < 0 ? BTN_WHEEL_BACK : BTN_WHEEL_FORWARD;
+    seat->mouse.count = 1;
+    const struct key_binding *match = match_mouse_binding(seat, term, button);
+    if (match == NULL || (match->action != BIND_ACTION_SCROLLBACK_UP_MOUSE &&
+                          match->action != BIND_ACTION_SCROLLBACK_DOWN_MOUSE))
+        return false;
+
+    seat->mouse.last_released_button = button;
+    if (match->action == BIND_ACTION_SCROLLBACK_UP_MOUSE)
+        pixels = -fabs(pixels);
+    else
+        pixels = fabs(pixels);
+
+    struct scroll *scroll = &term->render.scroll;
+    const int height = term->cell_height;
+    const int orig_view = term->grid->view;
+    const double orig_fraction = scroll->fraction;
+    const int orig_from = scroll->from;
+
+    /* Switching from an in-flight wheel animation to direct pointer input
+     * continues from the displayed position instead of snapping to the old
+     * animated target. */
+    if (direct && scroll->valid && scroll->from != 0 &&
+        scroll->view == term->grid->view)
+    {
+        const int disp_rows = scroll_row(scroll->shift, height);
+        const int moved = cmd_scrollback_mouse(term, disp_rows);
+        scroll->fraction = moved == disp_rows
+            ? (double)(scroll->shift - disp_rows * height)
+            : 0.;
+        scroll->from = 0;
+    }
+
+    double pos = scroll->fraction + pixels;
+    if (!direct && fmod(fabs(pixels), height) == 0.)
+        pos = round(pos / height) * height;
+
+    double lines = floor(pos / height);
+    double fraction = pos - lines * height;
+    if (fraction >= height) {
+        fraction = 0.;
+        lines += 1.;
+    } else if (fraction < 0.) {
+        fraction = 0.;
+    }
+
+    const int limit = term->grid->num_rows - 1;
+    const int rows = (int)min((double)limit, max((double)-limit, lines));
+    const int moved = cmd_scrollback_mouse(term, rows);
+
+    /* Drop excess motion at either boundary, including a partial row
+     * below the live screen. Keep subpixel precision between events. */
+    if (term->grid->view == term->grid->offset || moved != rows || lines != rows)
+        fraction = 0.;
+
+    if (term->grid->view != orig_view || fraction != orig_fraction ||
+        scroll->from != orig_from)
+    {
+        scroll->direct = direct;
+        scroll->retarget = !direct;
+        scroll->fraction = fraction;
+        render_refresh(term);
+    }
+
+    return true;
+}
+
 static void
 wl_pointer_axis(void *data, struct wl_pointer *wl_pointer,
                 uint32_t time, uint32_t axis, wl_fixed_t value)
@@ -3390,14 +3492,21 @@ wl_pointer_axis(void *data, struct wl_pointer *wl_pointer,
 
     const struct terminal *term = seat->mouse_focus;
 
+    const double delta =
+        mouse_scroll_multiplier(term, seat) * wl_fixed_to_double(value);
+    const bool direct = !seat->mouse.have_axis_source ||
+        (seat->mouse.axis_source != WL_POINTER_AXIS_SOURCE_WHEEL &&
+         seat->mouse.axis_source != WL_POINTER_AXIS_SOURCE_WHEEL_TILT);
+    if (mouse_scroll_pixels(seat, axis, delta * term->scale, direct))
+        return;
+
     /*
      * Aggregate scrolled amount until we get at least 1.0
      *
      * Without this, very slow scrolling will never actually scroll
      * anything.
      */
-    seat->mouse.aggregated[axis] +=
-        mouse_scroll_multiplier(term, seat) * wl_fixed_to_double(value);
+    seat->mouse.aggregated[axis] += delta;
     if (fabs(seat->mouse.aggregated[axis]) < seat->mouse_focus->cell_height)
         return;
 
@@ -3417,6 +3526,11 @@ wl_pointer_axis_discrete(void *data, struct wl_pointer *wl_pointer,
         return;
 
     seat->mouse.have_discrete = true;
+    const struct terminal *term = seat->mouse_focus;
+    const double pixels = discrete * mouse_scroll_multiplier(term, seat) * term->cell_height;
+    if (mouse_scroll_pixels(seat, axis, pixels, false))
+        return;
+
     int amount = discrete;
 
     if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
@@ -3458,6 +3572,23 @@ wl_pointer_axis_value120(void *data, struct wl_pointer *wl_pointer,
      * per-line value).
      */
     const double multiplier = mouse_scroll_multiplier(seat->mouse_focus, seat);
+    const double pixels = value120 * multiplier * seat->mouse_focus->cell_height / 120.;
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const int64_t now_ms = now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+    if (value120 % 120 != 0) {
+        seat->mouse.hi_res_wheel = true;
+        seat->mouse.last_hi_res_wheel_ms = now_ms;
+    } else if (seat->mouse.hi_res_wheel &&
+               now_ms - seat->mouse.last_hi_res_wheel_ms >= 500)
+    {
+        seat->mouse.hi_res_wheel = false;
+    }
+
+    if (mouse_scroll_pixels(seat, axis, pixels, seat->mouse.hi_res_wheel))
+        return;
+
     const double per_line = 120. / multiplier;
 
     seat->mouse.aggregated_120[axis] += (double)value120;
@@ -3480,12 +3611,16 @@ wl_pointer_frame(void *data, struct wl_pointer *wl_pointer)
         return;
 
     seat->mouse.have_discrete = false;
+    seat->mouse.have_axis_source = false;
 }
 
 static void
 wl_pointer_axis_source(void *data, struct wl_pointer *wl_pointer,
                        uint32_t axis_source)
 {
+    struct seat *seat = data;
+    seat->mouse.axis_source = axis_source;
+    seat->mouse.have_axis_source = true;
 }
 
 static void

@@ -500,6 +500,9 @@ ime_update_cursor_rect(struct seat *seat)
     row &= term->grid->num_rows - 1;
     x = term->margins.left + col * term->cell_width;
     y = term->margins.top + row * term->cell_height;
+    if (term->grid == &term->normal && term->render.scroll.valid &&
+        term->render.scroll.view == term->grid->view)
+        y -= term->render.scroll.shift;
 
     if (term->cursor_style == CURSOR_BEAM)
         width = 1;

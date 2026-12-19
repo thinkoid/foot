@@ -23,6 +23,7 @@
 #include "notify.h"
 #include "reaper.h"
 #include "shm.h"
+#include "scroll.h"
 #include "wayland.h"
 
 enum color_source {
@@ -92,7 +93,8 @@ struct cursor {
 };
 
 enum damage_type {DAMAGE_SCROLL, DAMAGE_SCROLL_REVERSE,
-                  DAMAGE_SCROLL_IN_VIEW, DAMAGE_SCROLL_REVERSE_IN_VIEW};
+                  DAMAGE_SCROLL_IN_VIEW, DAMAGE_SCROLL_REVERSE_IN_VIEW,
+                  DAMAGE_SCROLL_MOUSE, DAMAGE_SCROLL_REVERSE_MOUSE};
 
 struct damage {
     enum damage_type type;
@@ -666,6 +668,7 @@ struct terminal {
             bool urls;
         } pending;
 
+        struct scroll scroll;
         bool margins;  /* Someone explicitly requested a refresh of the margins */
         bool urgency;  /* Signal 'urgency' (paint borders red) */
 
